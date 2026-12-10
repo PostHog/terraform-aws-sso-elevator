@@ -209,17 +209,24 @@ class TestIntegrationWithAccessControl:
 
         import datetime
 
-        before = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
-        access_control.execute_decision(
-            decision=decision,
-            permission_set_name="eks-developer",
-            account_id="123456789012",
-            permission_duration=datetime.timedelta(hours=1),
-            approver=approver,
-            requester=requester,
-            reason="need eks access",
-        )
-        after = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        with patch("access_control.datetime") as mock_datetime:
+            mock_datetime.timezone = datetime.timezone
+            mock_datetime.datetime.now.side_effect = [
+                datetime.datetime(2026, 6, 1, 12, 0, 10, 654321, tzinfo=datetime.timezone.utc),
+                datetime.datetime(2026, 6, 1, 12, 0, 25, 654321, tzinfo=datetime.timezone.utc),
+            ]
+            access_control.execute_decision(
+                decision=decision,
+                permission_set_name="eks-developer",
+                account_id="123456789012",
+                permission_duration=datetime.timedelta(hours=1),
+                approver=approver,
+                requester=requester,
+                reason="need eks access",
+            )
+
+        expected_revoke_at = datetime.datetime(2026, 6, 1, 13, 0, 10, tzinfo=datetime.timezone.utc)
+        expected_expires_at = 1780318810
 
         mock_event_pub.publish_access_event.assert_called_once()
         call_kwargs = mock_event_pub.publish_access_event.call_args.kwargs
@@ -228,11 +235,10 @@ class TestIntegrationWithAccessControl:
         assert call_kwargs["permission_set_name"] == "eks-developer"
         assert call_kwargs["user_email"] == "requester@example.com"
         assert type(call_kwargs["expires_at"]) is int
+        assert call_kwargs["expires_at"] == expected_expires_at
 
         schedule_kwargs = mock_schedule.schedule_revoke_event.call_args.kwargs
-        revoke_at = schedule_kwargs["revoke_at"]
-        assert before + datetime.timedelta(hours=1) <= revoke_at <= after + datetime.timedelta(hours=1)
-        assert call_kwargs["expires_at"] == int(revoke_at.timestamp())
+        assert schedule_kwargs["revoke_at"] == expected_revoke_at
 
 
 class TestIntegrationWithRevoker:

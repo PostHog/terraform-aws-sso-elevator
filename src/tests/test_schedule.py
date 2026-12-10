@@ -1,5 +1,6 @@
 """Tests for schedule name generation, ConflictException retry, and supersession."""
 
+import re
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -801,3 +802,14 @@ class TestScheduleRevokeAt:
         assert captured["ScheduleExpression"] == "at(2026-06-01T12:30:45)"
         parsed = datetime.fromisoformat(captured["ScheduleExpression"][3:-1]).replace(tzinfo=timezone.utc)
         assert int(parsed.timestamp()) == int(revoke_at.timestamp())
+
+    def test_event_bridge_schedule_at_drops_microseconds_and_converts_to_utc(self):
+        assert schedule.event_bridge_schedule_at(datetime(2026, 6, 1, 12, 30, 45, 987654, tzinfo=timezone.utc)) == "at(2026-06-01T12:30:45)"
+        assert (
+            schedule.event_bridge_schedule_at(datetime(2026, 6, 1, 14, 30, 45, tzinfo=timezone(timedelta(hours=2))))
+            == "at(2026-06-01T12:30:45)"
+        )
+
+    def test_event_bridge_schedule_after_matches_expected_format(self):
+        expr = schedule.event_bridge_schedule_after(timedelta(hours=1))
+        assert re.fullmatch(r"at\(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\)", expr)
