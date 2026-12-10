@@ -1335,7 +1335,7 @@ def _build_account_extend_payload(requester_id: str = "U_REQ"):  # noqa: ANN202
         instance_arn="arn:aws:sso:::instance/ssoins-1234",
         user_principal_id="uid-123",
         account_name="dev",
-        approver={"id": requester_id, "email": "alice@example.com", "real_name": "Alice"},
+        approver={"id": "U_APP", "email": "approver@example.com", "real_name": "Approver"},
         requester={"id": requester_id, "email": "alice@example.com", "real_name": "Alice"},
     )
 
@@ -1367,21 +1367,27 @@ class TestExtendGrantPublishesAccessEvent:
     """
 
     def test_account_extend_publishes_grant_event(self, import_main):
+        from datetime import datetime, timedelta, timezone
+
         main_module = import_main
         payload = _build_account_extend_payload()
         body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
         client = MagicMock()
         client.chat_postMessage.return_value = {"ts": "9999.0001"}
 
+        before = datetime.now(timezone.utc).replace(microsecond=0)
         with (
             patch.object(main_module.slack_helpers, "delete_extend_grant_button"),
             patch.object(main_module.slack_helpers, "get_message_from_timestamp", return_value=None),
-            patch.object(main_module.schedule, "schedule_revoke_event", return_value=({"ScheduleArn": "arn:s"}, "new-sched")),
+            patch.object(
+                main_module.schedule, "schedule_revoke_event", return_value=({"ScheduleArn": "arn:s"}, "new-sched")
+            ) as mock_schedule,
             patch.object(main_module.sso, "create_account_assignment_and_wait_for_result"),
             patch.object(main_module.event_publisher, "publish_access_event") as mock_publish,
             patch("s3.log_operation"),
         ):
             main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
+        after = datetime.now(timezone.utc).replace(microsecond=0)
 
         mock_publish.assert_called_once()
         kwargs = mock_publish.call_args.kwargs
@@ -1390,6 +1396,12 @@ class TestExtendGrantPublishesAccessEvent:
         assert kwargs["permission_set_name"] == "eks-developer"
         assert kwargs["permission_set_arn"] == "arn:aws:sso:::permissionSet/ssoins-1234/ps-5678"
         assert kwargs["user_principal_id"] == "uid-123"
+        assert kwargs["user_email"] == "alice@example.com"
+        assert type(kwargs["expires_at"]) is int
+
+        revoke_at = mock_schedule.call_args.kwargs["revoke_at"]
+        assert before + timedelta(minutes=60) <= revoke_at <= after + timedelta(minutes=60)
+        assert kwargs["expires_at"] == int(revoke_at.timestamp())
 
     def test_account_extend_publishes_after_assignment_created(self, import_main):
         """The event must come AFTER CreateAccountAssignment succeeds — publishing first

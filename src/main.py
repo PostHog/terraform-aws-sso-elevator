@@ -1405,6 +1405,8 @@ def handle_extend_grant_button_click(body: dict, client: WebClient, context: Bol
                 return None
             raise
 
+        revoke_at = (datetime.now(timezone.utc) + extension_duration).replace(microsecond=0)
+
         # Required so the cross-account eks-auth-updater Lambda restores the user's entry
         # in the EKS aws-auth ConfigMap. Without it, EKS-bound extensions succeed in SSO
         # but kubectl access is never re-granted.
@@ -1414,6 +1416,8 @@ def handle_extend_grant_button_click(body: dict, client: WebClient, context: Bol
             permission_set_name=payload.permission_set_name or "",
             permission_set_arn=payload.permission_set_arn,
             user_principal_id=payload.user_principal_id,
+            user_email=requester.email,
+            expires_at=int(revoke_at.timestamp()),
         )
 
         _, schedule_name = schedule.schedule_revoke_event(
@@ -1428,6 +1432,7 @@ def handle_extend_grant_button_click(body: dict, client: WebClient, context: Bol
             account_name=payload.account_name,
             can_extend_expired_grant=True,
             extensions_count=new_extensions_count,
+            revoke_at=revoke_at,
         )
 
         # Post early revoke button for the extension

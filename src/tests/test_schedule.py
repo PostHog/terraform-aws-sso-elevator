@@ -763,3 +763,56 @@ class TestGetSchedulesVanishingScheduleRace:
 
         with pytest.raises(botocore.exceptions.ClientError):
             schedule.get_schedules(client)
+
+
+class TestScheduleRevokeAt:
+    def test_schedule_revoke_event_uses_explicit_revoke_at(self):
+        captured: dict = {}
+
+        def fake_create(client, name_prefix, build_input, create_kwargs):  # noqa: ARG001
+            captured.update(create_kwargs)
+            return ({"ScheduleArn": "arn:s"}, "new-sched")
+
+        revoke_at = datetime(2026, 6, 1, 12, 30, 45, tzinfo=timezone.utc)
+        with (
+            patch.object(schedule, "_create_schedule_with_retry", side_effect=fake_create),
+            patch.object(schedule, "get_and_delete_scheduled_revoke_event_if_already_exist", return_value=[]),
+        ):
+            schedule.schedule_revoke_event(
+                schedule_client=MagicMock(),
+                permission_duration=timedelta(hours=1),
+                approver=_make_user(),
+                requester=_make_user(),
+                user_account_assignment=_make_account_assignment(),
+                slack_client=MagicMock(),
+                revoke_at=revoke_at,
+            )
+
+        assert captured["ScheduleExpression"] == "at(2026-06-01T12:30:45)"
+        parsed = datetime.fromisoformat(captured["ScheduleExpression"][3:-1]).replace(tzinfo=timezone.utc)
+        assert int(parsed.timestamp()) == int(revoke_at.timestamp())
+
+    def test_schedule_revoke_event_computes_from_duration_when_revoke_at_omitted(self):
+        captured: dict = {}
+
+        def fake_create(client, name_prefix, build_input, create_kwargs):  # noqa: ARG001
+            captured.update(create_kwargs)
+            return ({"ScheduleArn": "arn:s"}, "new-sched")
+
+        before = datetime.now(timezone.utc).replace(microsecond=0)
+        with (
+            patch.object(schedule, "_create_schedule_with_retry", side_effect=fake_create),
+            patch.object(schedule, "get_and_delete_scheduled_revoke_event_if_already_exist", return_value=[]),
+        ):
+            schedule.schedule_revoke_event(
+                schedule_client=MagicMock(),
+                permission_duration=timedelta(hours=2),
+                approver=_make_user(),
+                requester=_make_user(),
+                user_account_assignment=_make_account_assignment(),
+                slack_client=MagicMock(),
+            )
+        after = datetime.now(timezone.utc).replace(microsecond=0)
+
+        parsed = datetime.fromisoformat(captured["ScheduleExpression"][3:-1]).replace(tzinfo=timezone.utc)
+        assert before + timedelta(hours=2) <= parsed <= after + timedelta(hours=2)

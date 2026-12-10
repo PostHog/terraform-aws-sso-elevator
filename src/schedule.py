@@ -246,9 +246,12 @@ def mark_superseded(slack_client: slack_sdk.WebClient, thread_ts: str) -> None:
     slack_helpers.delete_early_revoke_button(slack_client, cfg.slack_channel_id, thread_ts)
 
 
+def event_bridge_schedule_at(at_time: datetime) -> str:
+    return f"at({at_time.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')})"
+
+
 def event_bridge_schedule_after(td: timedelta) -> str:
-    now = datetime.now(timezone.utc)
-    return f"at({(now + td).replace(microsecond=0).isoformat().replace('+00:00', '')})"
+    return event_bridge_schedule_at(datetime.now(timezone.utc) + td)
 
 
 def schedule_revoke_event(  # noqa: PLR0913
@@ -263,6 +266,7 @@ def schedule_revoke_event(  # noqa: PLR0913
     account_name: str | None = None,
     can_extend_expired_grant: bool = False,
     extensions_count: int = 0,
+    revoke_at: datetime | None = None,
 ) -> tuple[scheduler_type_defs.CreateScheduleOutputTypeDef, str]:
     """Schedule a revoke event.
 
@@ -293,6 +297,8 @@ def schedule_revoke_event(  # noqa: PLR0913
         logger.debug("Creating schedule", extra={"revoke_event": revoke_event})
         return json.dumps({"action": "event_bridge_revoke", "revoke_event": revoke_event.json()})
 
+    schedule_expression = event_bridge_schedule_at(revoke_at) if revoke_at is not None else event_bridge_schedule_after(permission_duration)
+
     return _create_schedule_with_retry(
         schedule_client,
         name_prefix=cfg.revoker_function_name,
@@ -301,7 +307,7 @@ def schedule_revoke_event(  # noqa: PLR0913
             "ActionAfterCompletion": "NONE",
             "FlexibleTimeWindow": {"Mode": "OFF"},
             "GroupName": cfg.schedule_group_name,
-            "ScheduleExpression": event_bridge_schedule_after(permission_duration),
+            "ScheduleExpression": schedule_expression,
             "State": "ENABLED",
             "Target": scheduler_type_defs.TargetTypeDef(
                 Arn=cfg.revoker_function_arn,
