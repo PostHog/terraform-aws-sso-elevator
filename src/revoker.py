@@ -490,12 +490,13 @@ def handle_account_assignment_deletion(  # noqa: PLR0913
     )
 
     user_email: str | None = None
-    try:
-        identity_store_id = sso.get_identity_store_id(cfg, sso_client)
-        emails = sso.get_user_emails(identitystore_client, identity_store_id, account_assignment.user_principal_id)
-        user_email = emails[0] if emails else None
-    except Exception as error:
-        logger.exception(f"Failed to resolve user email for principal {account_assignment.user_principal_id}: {error}")
+    if event_publisher.is_enabled():
+        try:
+            identity_store_id = sso.get_identity_store_id(cfg, sso_client)
+            emails = sso.get_user_emails(identitystore_client, identity_store_id, account_assignment.user_principal_id)
+            user_email = emails[0] if emails else None
+        except Exception as error:
+            logger.exception(f"Failed to resolve user email for principal {account_assignment.user_principal_id}: {error}")
 
     event_publisher.publish_access_event(
         action="revoke",

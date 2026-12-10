@@ -424,12 +424,14 @@ class TestIntegrationWithRevoker:
         assert call_kwargs["user_email"] is None
         assert call_kwargs["expires_at"] is None
 
+    @patch("revoker.logger")
     @patch("revoker.event_publisher")
     @patch("revoker.s3")
     @patch("revoker.sso")
-    @patch("revoker.slack_helpers")
     @patch("revoker.organizations")
-    def test_inconsistency_revoke_publishes_null_email_when_user_has_no_emails(self, mock_orgs, mock_sh, mock_sso, mock_s3, mock_event_pub):
+    def test_inconsistency_revoke_publishes_null_email_when_user_has_no_emails(
+        self, mock_orgs, mock_sso, mock_s3, mock_event_pub, mock_logger
+    ):
         import revoker
         import sso as sso_module
 
@@ -457,10 +459,54 @@ class TestIntegrationWithRevoker:
             identitystore_client=MagicMock(),
         )
 
+        mock_sso.get_user_emails.assert_called_once()
+        mock_logger.exception.assert_not_called()
         mock_event_pub.publish_access_event.assert_called_once()
         call_kwargs = mock_event_pub.publish_access_event.call_args.kwargs
         assert call_kwargs["user_email"] is None
         assert call_kwargs["expires_at"] is None
+
+    @patch.dict(os.environ, {"EVENT_BUS_ARN": ""})
+    @patch("event_publisher._get_events_client")
+    @patch("revoker.slack_notify_user_on_revoke")
+    @patch("revoker.s3")
+    @patch("revoker.sso")
+    @patch("revoker.organizations")
+    def test_inconsistency_revoke_skips_email_lookup_when_event_bus_disabled(
+        self, mock_orgs, mock_sso, mock_s3, mock_notify, mock_get_events_client
+    ):
+        import revoker
+        import sso as sso_module
+
+        assignment = sso_module.UserAccountAssignment(
+            instance_arn="arn:aws:sso:::instance/ssoins-1234",
+            account_id="123456789012",
+            permission_set_arn="arn:aws:sso:::permissionSet/ps-5678",
+            user_principal_id="user-principal-123",
+        )
+
+        mock_sso.describe_permission_set.return_value = MagicMock(name="eks-developer")
+        mock_sso.delete_account_assignment_and_wait_for_result.return_value = MagicMock(request_id="req-456")
+        mock_orgs.describe_account.return_value = MagicMock(id="123456789012", name="dev")
+
+        cfg = MagicMock()
+        cfg.post_update_to_slack = True
+
+        revoker.handle_account_assignment_deletion(
+            account_assignment=assignment,
+            cfg=cfg,
+            sso_client=MagicMock(),
+            org_client=MagicMock(),
+            slack_client=MagicMock(),
+            identitystore_client=MagicMock(),
+        )
+
+        mock_sso.get_identity_store_id.assert_not_called()
+        mock_sso.get_user_emails.assert_not_called()
+        mock_get_events_client.assert_not_called()
+        mock_sso.delete_account_assignment_and_wait_for_result.assert_called_once()
+        mock_s3.log_operation.assert_called_once()
+        mock_notify.assert_called_once()
 
     @patch("revoker.event_publisher")
     @patch("revoker.s3")

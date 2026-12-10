@@ -26,6 +26,14 @@ def _get_events_client() -> EventBridgeClient:
     return _events_client
 
 
+def _get_event_bus_arn() -> str:
+    return os.environ.get("EVENT_BUS_ARN", "")
+
+
+def is_enabled() -> bool:
+    return bool(_get_event_bus_arn())
+
+
 def publish_access_event(  # noqa: PLR0913
     action: str,
     account_id: str,
@@ -41,9 +49,9 @@ def publish_access_event(  # noqa: PLR0913
     Logs errors but does not raise — event publishing should never
     block the main grant/revoke flow.
     """
-    bus_arn = os.environ.get("EVENT_BUS_ARN", "")
-    if not bus_arn:
+    if not is_enabled():
         return
+    bus_arn = _get_event_bus_arn()
 
     detail = {
         "action": action,

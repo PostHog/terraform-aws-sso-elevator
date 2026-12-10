@@ -338,6 +338,9 @@ class TestMarkSuperseded:
         mock_delete_btn.assert_not_called()
 
 
+_FIXED_REVOKE_AT = datetime(2026, 6, 1, 12, 30, 45, tzinfo=timezone.utc)
+
+
 class TestScheduleRevokeEventSupersedesOrphan:
     """schedule_revoke_event should mark orphaned old-grant messages as SUPERSEDED."""
 
@@ -366,6 +369,7 @@ class TestScheduleRevokeEventSupersedesOrphan:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts="new.999",
             )
 
@@ -394,6 +398,7 @@ class TestScheduleRevokeEventSupersedesOrphan:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts=same_ts,
             )
 
@@ -420,6 +425,7 @@ class TestScheduleRevokeEventSupersedesOrphan:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts="new.999",
             )
 
@@ -447,6 +453,7 @@ class TestScheduleRevokeEventSupersedesOrphan:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts="shared.123",
             )
 
@@ -565,6 +572,7 @@ class TestSupersessionEndToEnd:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts="new.999",
             )
 
@@ -598,6 +606,7 @@ class TestSupersessionEndToEnd:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts=same_ts,
             )
 
@@ -628,6 +637,7 @@ class TestRevokeSchedulesPersistAfterFiring:
                 requester=_make_user(),
                 user_account_assignment=_make_account_assignment(),
                 slack_client=MagicMock(),
+                revoke_at=_FIXED_REVOKE_AT,
             )
 
         assert captured["ActionAfterCompletion"] == "NONE"
@@ -791,28 +801,3 @@ class TestScheduleRevokeAt:
         assert captured["ScheduleExpression"] == "at(2026-06-01T12:30:45)"
         parsed = datetime.fromisoformat(captured["ScheduleExpression"][3:-1]).replace(tzinfo=timezone.utc)
         assert int(parsed.timestamp()) == int(revoke_at.timestamp())
-
-    def test_schedule_revoke_event_computes_from_duration_when_revoke_at_omitted(self):
-        captured: dict = {}
-
-        def fake_create(client, name_prefix, build_input, create_kwargs):  # noqa: ARG001
-            captured.update(create_kwargs)
-            return ({"ScheduleArn": "arn:s"}, "new-sched")
-
-        before = datetime.now(timezone.utc).replace(microsecond=0)
-        with (
-            patch.object(schedule, "_create_schedule_with_retry", side_effect=fake_create),
-            patch.object(schedule, "get_and_delete_scheduled_revoke_event_if_already_exist", return_value=[]),
-        ):
-            schedule.schedule_revoke_event(
-                schedule_client=MagicMock(),
-                permission_duration=timedelta(hours=2),
-                approver=_make_user(),
-                requester=_make_user(),
-                user_account_assignment=_make_account_assignment(),
-                slack_client=MagicMock(),
-            )
-        after = datetime.now(timezone.utc).replace(microsecond=0)
-
-        parsed = datetime.fromisoformat(captured["ScheduleExpression"][3:-1]).replace(tzinfo=timezone.utc)
-        assert before + timedelta(hours=2) <= parsed <= after + timedelta(hours=2)

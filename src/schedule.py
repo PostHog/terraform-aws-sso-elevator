@@ -261,12 +261,12 @@ def schedule_revoke_event(  # noqa: PLR0913
     requester: entities.slack.User,
     user_account_assignment: sso.UserAccountAssignment,
     slack_client: slack_sdk.WebClient,
+    revoke_at: datetime,
     thread_ts: str | None = None,
     permission_set_name: str | None = None,
     account_name: str | None = None,
     can_extend_expired_grant: bool = False,
     extensions_count: int = 0,
-    revoke_at: datetime | None = None,
 ) -> tuple[scheduler_type_defs.CreateScheduleOutputTypeDef, str]:
     """Schedule a revoke event.
 
@@ -297,8 +297,6 @@ def schedule_revoke_event(  # noqa: PLR0913
         logger.debug("Creating schedule", extra={"revoke_event": revoke_event})
         return json.dumps({"action": "event_bridge_revoke", "revoke_event": revoke_event.json()})
 
-    schedule_expression = event_bridge_schedule_at(revoke_at) if revoke_at is not None else event_bridge_schedule_after(permission_duration)
-
     return _create_schedule_with_retry(
         schedule_client,
         name_prefix=cfg.revoker_function_name,
@@ -307,7 +305,7 @@ def schedule_revoke_event(  # noqa: PLR0913
             "ActionAfterCompletion": "NONE",
             "FlexibleTimeWindow": {"Mode": "OFF"},
             "GroupName": cfg.schedule_group_name,
-            "ScheduleExpression": schedule_expression,
+            "ScheduleExpression": event_bridge_schedule_at(revoke_at),
             "State": "ENABLED",
             "Target": scheduler_type_defs.TargetTypeDef(
                 Arn=cfg.revoker_function_arn,
