@@ -338,12 +338,16 @@ def execute_decision(  # noqa: PLR0913
         ),
     )
 
+    revoke_at = (datetime.datetime.now(datetime.timezone.utc) + permission_duration).replace(microsecond=0)
+
     event_publisher.publish_access_event(
         action="grant",
         account_id=account_id,
         permission_set_name=permission_set.name,
         permission_set_arn=permission_set.arn,
         user_principal_id=sso_user_principal_id,
+        user_email=requester.email,
+        expires_at=int(revoke_at.timestamp()),
     )
 
     # Check if any matching statement enables extend expired grant
@@ -362,6 +366,7 @@ def execute_decision(  # noqa: PLR0913
             account_name=account.name,
             can_extend_expired_grant=can_extend,
             extensions_count=0,
+            revoke_at=revoke_at,
         )
     except Exception as e:
         _rollback_account_grant_on_schedule_failure(

@@ -1335,7 +1335,7 @@ def _build_account_extend_payload(requester_id: str = "U_REQ"):  # noqa: ANN202
         instance_arn="arn:aws:sso:::instance/ssoins-1234",
         user_principal_id="uid-123",
         account_name="dev",
-        approver={"id": requester_id, "email": "alice@example.com", "real_name": "Alice"},
+        approver={"id": "U_APP", "email": "approver@example.com", "real_name": "Approver"},
         requester={"id": requester_id, "email": "alice@example.com", "real_name": "Alice"},
     )
 
@@ -1367,21 +1367,42 @@ class TestExtendGrantPublishesAccessEvent:
     """
 
     def test_account_extend_publishes_grant_event(self, import_main):
+        import datetime as dt_module
+        from datetime import datetime, timedelta, timezone
+
         main_module = import_main
-        payload = _build_account_extend_payload()
+        payload = _build_account_extend_payload().model_copy(update={"expired_at": "2026-06-01T11:45:00+00:00"})
         body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
         client = MagicMock()
         client.chat_postMessage.return_value = {"ts": "9999.0001"}
 
+        base = datetime(2026, 6, 1, 12, 0, 0, 500000, tzinfo=timezone.utc)
+        step = timedelta(seconds=15)
+        call_index = 0
+
+        class _SteppingDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):  # noqa: ARG003
+                nonlocal call_index
+                value = base + step * call_index
+                call_index += 1
+                return value
+
         with (
+            patch.object(dt_module, "datetime", _SteppingDatetime),
             patch.object(main_module.slack_helpers, "delete_extend_grant_button"),
             patch.object(main_module.slack_helpers, "get_message_from_timestamp", return_value=None),
-            patch.object(main_module.schedule, "schedule_revoke_event", return_value=({"ScheduleArn": "arn:s"}, "new-sched")),
+            patch.object(
+                main_module.schedule, "schedule_revoke_event", return_value=({"ScheduleArn": "arn:s"}, "new-sched")
+            ) as mock_schedule,
             patch.object(main_module.sso, "create_account_assignment_and_wait_for_result"),
             patch.object(main_module.event_publisher, "publish_access_event") as mock_publish,
             patch("s3.log_operation"),
         ):
             main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
+
+        expected_revoke_at = datetime(2026, 6, 1, 13, 0, 15, tzinfo=timezone.utc)
+        expected_expires_at = 1780318815
 
         mock_publish.assert_called_once()
         kwargs = mock_publish.call_args.kwargs
@@ -1390,6 +1411,10 @@ class TestExtendGrantPublishesAccessEvent:
         assert kwargs["permission_set_name"] == "eks-developer"
         assert kwargs["permission_set_arn"] == "arn:aws:sso:::permissionSet/ssoins-1234/ps-5678"
         assert kwargs["user_principal_id"] == "uid-123"
+        assert kwargs["user_email"] == "alice@example.com"
+        assert type(kwargs["expires_at"]) is int
+        assert kwargs["expires_at"] == expected_expires_at
+        assert mock_schedule.call_args.kwargs["revoke_at"] == expected_revoke_at
 
     def test_account_extend_publishes_after_assignment_created(self, import_main):
         """The event must come AFTER CreateAccountAssignment succeeds — publishing first

@@ -240,6 +240,8 @@ def handle_early_account_revocation(  # noqa: PLR0913
         permission_set_name=permission_set.name,
         permission_set_arn=user_account_assignment.permission_set_arn,
         user_principal_id=user_account_assignment.user_principal_id,
+        user_email=requester.email,
+        expires_at=None,
     )
 
     analytics.capture(
@@ -487,12 +489,23 @@ def handle_account_assignment_deletion(  # noqa: PLR0913
         ),
     )
 
+    user_email: str | None = None
+    if event_publisher.is_enabled():
+        try:
+            identity_store_id = sso.get_identity_store_id(cfg, sso_client)
+            emails = sso.get_user_emails(identitystore_client, identity_store_id, account_assignment.user_principal_id)
+            user_email = emails[0] if emails else None
+        except Exception as error:
+            logger.exception(f"Failed to resolve user email for principal {account_assignment.user_principal_id}: {error}")
+
     event_publisher.publish_access_event(
         action="revoke",
         account_id=account_assignment.account_id,
         permission_set_name=permission_set.name,
         permission_set_arn=account_assignment.permission_set_arn,
         user_principal_id=account_assignment.user_principal_id,
+        user_email=user_email,
+        expires_at=None,
     )
 
     if cfg.post_update_to_slack:
@@ -677,6 +690,8 @@ def handle_scheduled_account_assignment_deletion(  # noqa: PLR0913
         permission_set_name=permission_set.name,
         permission_set_arn=user_account_assignment.permission_set_arn,
         user_principal_id=user_account_assignment.user_principal_id,
+        user_email=revoke_event.requester.email,
+        expires_at=None,
     )
 
     schedule.delete_schedule(scheduler_client, revoke_event.schedule_name)

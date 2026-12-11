@@ -26,12 +26,22 @@ def _get_events_client() -> EventBridgeClient:
     return _events_client
 
 
-def publish_access_event(
+def _get_event_bus_arn() -> str:
+    return os.environ.get("EVENT_BUS_ARN", "")
+
+
+def is_enabled() -> bool:
+    return bool(_get_event_bus_arn())
+
+
+def publish_access_event(  # noqa: PLR0913
     action: str,
     account_id: str,
     permission_set_name: str,
     permission_set_arn: str,
     user_principal_id: str,
+    user_email: str | None,
+    expires_at: int | None,
 ) -> None:
     """Publish an access change event to EventBridge.
 
@@ -39,9 +49,9 @@ def publish_access_event(
     Logs errors but does not raise — event publishing should never
     block the main grant/revoke flow.
     """
-    bus_arn = os.environ.get("EVENT_BUS_ARN", "")
-    if not bus_arn:
+    if not is_enabled():
         return
+    bus_arn = _get_event_bus_arn()
 
     detail = {
         "action": action,
@@ -49,6 +59,8 @@ def publish_access_event(
         "permission_set_name": permission_set_name,
         "permission_set_arn": permission_set_arn,
         "user_principal_id": user_principal_id,
+        "user_email": user_email,
+        "expires_at": expires_at,
     }
 
     try:

@@ -1,5 +1,6 @@
 """Tests for schedule name generation, ConflictException retry, and supersession."""
 
+import re
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -338,6 +339,9 @@ class TestMarkSuperseded:
         mock_delete_btn.assert_not_called()
 
 
+_FIXED_REVOKE_AT = datetime(2026, 6, 1, 12, 30, 45, tzinfo=timezone.utc)
+
+
 class TestScheduleRevokeEventSupersedesOrphan:
     """schedule_revoke_event should mark orphaned old-grant messages as SUPERSEDED."""
 
@@ -366,6 +370,7 @@ class TestScheduleRevokeEventSupersedesOrphan:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts="new.999",
             )
 
@@ -394,6 +399,7 @@ class TestScheduleRevokeEventSupersedesOrphan:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts=same_ts,
             )
 
@@ -420,6 +426,7 @@ class TestScheduleRevokeEventSupersedesOrphan:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts="new.999",
             )
 
@@ -447,6 +454,7 @@ class TestScheduleRevokeEventSupersedesOrphan:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts="shared.123",
             )
 
@@ -565,6 +573,7 @@ class TestSupersessionEndToEnd:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts="new.999",
             )
 
@@ -598,6 +607,7 @@ class TestSupersessionEndToEnd:
                 requester=_make_user(),
                 user_account_assignment=assignment,
                 slack_client=slack_client,
+                revoke_at=_FIXED_REVOKE_AT,
                 thread_ts=same_ts,
             )
 
@@ -628,6 +638,7 @@ class TestRevokeSchedulesPersistAfterFiring:
                 requester=_make_user(),
                 user_account_assignment=_make_account_assignment(),
                 slack_client=MagicMock(),
+                revoke_at=_FIXED_REVOKE_AT,
             )
 
         assert captured["ActionAfterCompletion"] == "NONE"
@@ -763,3 +774,42 @@ class TestGetSchedulesVanishingScheduleRace:
 
         with pytest.raises(botocore.exceptions.ClientError):
             schedule.get_schedules(client)
+
+
+class TestScheduleRevokeAt:
+    def test_schedule_revoke_event_uses_explicit_revoke_at(self):
+        captured: dict = {}
+
+        def fake_create(client, name_prefix, build_input, create_kwargs):  # noqa: ARG001
+            captured.update(create_kwargs)
+            return ({"ScheduleArn": "arn:s"}, "new-sched")
+
+        revoke_at = datetime(2026, 6, 1, 12, 30, 45, tzinfo=timezone.utc)
+        with (
+            patch.object(schedule, "_create_schedule_with_retry", side_effect=fake_create),
+            patch.object(schedule, "get_and_delete_scheduled_revoke_event_if_already_exist", return_value=[]),
+        ):
+            schedule.schedule_revoke_event(
+                schedule_client=MagicMock(),
+                permission_duration=timedelta(hours=1),
+                approver=_make_user(),
+                requester=_make_user(),
+                user_account_assignment=_make_account_assignment(),
+                slack_client=MagicMock(),
+                revoke_at=revoke_at,
+            )
+
+        assert captured["ScheduleExpression"] == "at(2026-06-01T12:30:45)"
+        parsed = datetime.fromisoformat(captured["ScheduleExpression"][3:-1]).replace(tzinfo=timezone.utc)
+        assert int(parsed.timestamp()) == int(revoke_at.timestamp())
+
+    def test_event_bridge_schedule_at_drops_microseconds_and_converts_to_utc(self):
+        assert schedule.event_bridge_schedule_at(datetime(2026, 6, 1, 12, 30, 45, 987654, tzinfo=timezone.utc)) == "at(2026-06-01T12:30:45)"
+        assert (
+            schedule.event_bridge_schedule_at(datetime(2026, 6, 1, 14, 30, 45, tzinfo=timezone(timedelta(hours=2))))
+            == "at(2026-06-01T12:30:45)"
+        )
+
+    def test_event_bridge_schedule_after_matches_expected_format(self):
+        expr = schedule.event_bridge_schedule_after(timedelta(hours=1))
+        assert re.fullmatch(r"at\(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\)", expr)
