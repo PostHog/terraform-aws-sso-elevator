@@ -1308,12 +1308,17 @@ class TestHandlePermissionSetSelection:
 # ---------------------------------------------------------------------------
 
 
-def _build_extend_button_body(payload_json: str, clicker_id: str = "U_REQ") -> dict:
+def _build_extend_button_body(
+    payload_json: str,
+    clicker_id: str = "U_REQ",
+    thread_ts: str = "1700000000.123456",
+    message_ts: str = "1700000000.123456",
+) -> dict:
     """Mimic the Slack button-click body that Bolt passes to the handler."""
     return {
         "user": {"id": clicker_id},
         "channel": {"id": "C_TEST"},
-        "message": {"thread_ts": "1700000000.123456", "ts": "1700000000.123456"},
+        "message": {"thread_ts": thread_ts, "ts": message_ts},
         "actions": [{"value": payload_json}],
         "trigger_id": "tg-1",
     }
@@ -1340,14 +1345,18 @@ def _build_account_extend_payload(requester_id: str = "U_REQ"):  # noqa: ANN202
     )
 
 
-def _build_extend_statement(required_group_membership=(), can_extend_expired_grant: bool = True):  # noqa: ANN202
+def _build_extend_statement(
+    required_group_membership=(),
+    can_extend_expired_grant: bool = True,
+    permission_set: str = "eks-developer",
+):  # noqa: ANN202
     from statement import Statement
 
     return Statement.model_validate(
         {
             "resource_type": "Account",
             "resource": ["111111111111"],
-            "permission_set": ["eks-developer"],
+            "permission_set": [permission_set],
             "approvers": ["approver@example.com"],
             "required_group_membership": list(required_group_membership),
             "can_extend_expired_grant": can_extend_expired_grant,
@@ -1565,16 +1574,18 @@ class TestExtendGrantPublishesAccessEvent:
 class TestExtendGrantRequesterEligibility:
     """Account grant extensions re-check requester group membership before granting."""
 
-    def test_eligible_requester_extends_when_in_required_group(self, import_main):
+    def test_eligible_requester_extends_using_payload_principal_id(self, import_main):
         main_module = import_main
         main_module.cfg.statements = frozenset([_build_extend_statement(["group-1"])])
-        payload = _build_account_extend_payload()
+        payload = _build_account_extend_payload().model_copy(update={"user_principal_id": "uid-payload"})
         body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
         client = MagicMock()
         client.chat_postMessage.return_value = {"ts": "9999.0001"}
 
         with (
-            patch.object(main_module.sso, "get_group_ids_for_email", return_value={"group-1"}) as mock_groups,
+            patch.object(main_module.sso, "get_identity_store_id", return_value="d-123456") as mock_store_id,
+            patch.object(main_module.sso, "get_user_group_ids", return_value={"group-1"}) as mock_user_groups,
+            patch.object(main_module.sso, "get_group_ids_for_email", return_value=set()) as mock_email_groups,
             patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
             patch.object(main_module.slack_helpers, "get_message_from_timestamp", return_value=None),
             patch.object(
@@ -1586,29 +1597,38 @@ class TestExtendGrantRequesterEligibility:
         ):
             main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
 
-        mock_groups.assert_called_once_with(
-            main_module.identity_store_client,
-            main_module.sso_client,
-            main_module.cfg,
-            "alice@example.com",
+        mock_email_groups.assert_not_called()
+        mock_store_id.assert_called_once_with(main_module.cfg, main_module.sso_client)
+        mock_user_groups.assert_called_once_with(
+            identity_store_client=main_module.identity_store_client,
+            identity_store_id="d-123456",
+            user_principal_id="uid-payload",
         )
         mock_delete_btn.assert_called_once()
         mock_create.assert_called_once()
+        assert mock_create.call_args.args[1].user_principal_id == "uid-payload"
         mock_publish.assert_called_once()
         mock_schedule.assert_called_once()
         mock_audit.assert_called_once()
         texts = [c.kwargs.get("text", "") for c in client.chat_postMessage.call_args_list]
         assert any("Access extended for 60 minutes." in t for t in texts), texts
 
-    def test_ineligible_requester_refused_and_button_removed(self, import_main):
+    def test_ineligible_payload_principal_refused_and_clicked_button_deleted_directly(self, import_main):
         main_module = import_main
         main_module.cfg.statements = frozenset([_build_extend_statement(["group-1"])])
-        payload = _build_account_extend_payload()
-        body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
+        payload = _build_account_extend_payload().model_copy(update={"user_principal_id": "uid-payload"})
+        body = _build_extend_button_body(
+            payload.model_dump_json(),
+            clicker_id="U_REQ",
+            thread_ts="1700000000.123456",
+            message_ts="1700000000.999999",
+        )
         client = MagicMock()
 
         with (
-            patch.object(main_module.sso, "get_group_ids_for_email", return_value=set()) as mock_groups,
+            patch.object(main_module.sso, "get_identity_store_id", return_value="d-123456"),
+            patch.object(main_module.sso, "get_user_group_ids", return_value=set()) as mock_user_groups,
+            patch.object(main_module.sso, "get_group_ids_for_email", return_value={"group-1"}) as mock_email_groups,
             patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
             patch.object(main_module.schedule, "schedule_revoke_event") as mock_schedule,
             patch.object(main_module.sso, "create_account_assignment_and_wait_for_result") as mock_create,
@@ -1617,24 +1637,73 @@ class TestExtendGrantRequesterEligibility:
         ):
             main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
 
-        mock_groups.assert_called_once()
-        mock_delete_btn.assert_called_once()
+        mock_email_groups.assert_not_called()
+        mock_user_groups.assert_called_once_with(
+            identity_store_client=main_module.identity_store_client,
+            identity_store_id="d-123456",
+            user_principal_id="uid-payload",
+        )
+        mock_delete_btn.assert_not_called()
+        client.chat_delete.assert_called_once_with(channel="C_TEST", ts="1700000000.999999")
         mock_create.assert_not_called()
         mock_publish.assert_not_called()
         mock_schedule.assert_not_called()
         mock_audit.assert_not_called()
-        texts = [c.kwargs.get("text", "") for c in client.chat_postMessage.call_args_list]
-        assert any("no longer eligible" in t and "new" in t for t in texts), texts
+        client.chat_postMessage.assert_called_once()
+        post_kwargs = client.chat_postMessage.call_args.kwargs
+        assert post_kwargs["thread_ts"] == "1700000000.123456"
+        assert "no longer eligible" in post_kwargs["text"] and "new" in post_kwargs["text"]
+
+    def test_ineligible_refusal_posts_message_even_when_button_delete_fails(self, import_main):
+        main_module = import_main
+        main_module.cfg.statements = frozenset([_build_extend_statement(["group-1"])])
+        payload = _build_account_extend_payload()
+        body = _build_extend_button_body(
+            payload.model_dump_json(),
+            clicker_id="U_REQ",
+            thread_ts="1700000000.123456",
+            message_ts="1700000000.999999",
+        )
+        client = MagicMock()
+        client.chat_delete.side_effect = RuntimeError("slack delete failed")
+
+        with (
+            patch.object(main_module.sso, "get_identity_store_id", return_value="d-123456"),
+            patch.object(main_module.sso, "get_user_group_ids", return_value=set()),
+            patch.object(main_module.logger, "exception") as mock_log_exc,
+            patch.object(main_module.schedule, "schedule_revoke_event") as mock_schedule,
+            patch.object(main_module.sso, "create_account_assignment_and_wait_for_result") as mock_create,
+            patch.object(main_module.event_publisher, "publish_access_event") as mock_publish,
+            patch("s3.log_operation") as mock_audit,
+        ):
+            main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
+
+        client.chat_delete.assert_called_once_with(channel="C_TEST", ts="1700000000.999999")
+        mock_log_exc.assert_called_once()
+        mock_create.assert_not_called()
+        mock_publish.assert_not_called()
+        mock_schedule.assert_not_called()
+        mock_audit.assert_not_called()
+        client.chat_postMessage.assert_called_once()
+        post_kwargs = client.chat_postMessage.call_args.kwargs
+        assert post_kwargs["thread_ts"] == "1700000000.123456"
+        assert "no longer eligible" in post_kwargs["text"]
 
     def test_refused_when_no_statement_covers_grant_anymore(self, import_main):
         main_module = import_main
         main_module.cfg.statements = frozenset()
         payload = _build_account_extend_payload()
-        body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
+        body = _build_extend_button_body(
+            payload.model_dump_json(),
+            clicker_id="U_REQ",
+            thread_ts="1700000000.123456",
+            message_ts="1700000000.999999",
+        )
         client = MagicMock()
 
         with (
-            patch.object(main_module.sso, "get_group_ids_for_email") as mock_groups,
+            patch.object(main_module.sso, "get_user_group_ids") as mock_user_groups,
+            patch.object(main_module.sso, "get_group_ids_for_email") as mock_email_groups,
             patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
             patch.object(main_module.schedule, "schedule_revoke_event") as mock_schedule,
             patch.object(main_module.sso, "create_account_assignment_and_wait_for_result") as mock_create,
@@ -1643,8 +1712,10 @@ class TestExtendGrantRequesterEligibility:
         ):
             main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
 
-        mock_groups.assert_not_called()
-        mock_delete_btn.assert_called_once()
+        mock_user_groups.assert_not_called()
+        mock_email_groups.assert_not_called()
+        mock_delete_btn.assert_not_called()
+        client.chat_delete.assert_called_once_with(channel="C_TEST", ts="1700000000.999999")
         mock_create.assert_not_called()
         mock_publish.assert_not_called()
         mock_schedule.assert_not_called()
@@ -1661,9 +1732,10 @@ class TestExtendGrantRequesterEligibility:
         client.chat_postMessage.return_value = {"ts": "9999.0001"}
 
         with (
+            patch.object(main_module.sso, "get_identity_store_id", return_value="d-123456"),
             patch.object(
                 main_module.sso,
-                "get_group_ids_for_email",
+                "get_user_group_ids",
                 side_effect=[RuntimeError("identity store unavailable"), {"group-1"}],
             ),
             patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
@@ -1677,6 +1749,7 @@ class TestExtendGrantRequesterEligibility:
         ):
             main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
 
+            client.chat_delete.assert_not_called()
             mock_delete_btn.assert_not_called()
             mock_create.assert_not_called()
             mock_publish.assert_not_called()
@@ -1703,7 +1776,8 @@ class TestExtendGrantRequesterEligibility:
         client.chat_postMessage.return_value = {"ts": "9999.0001"}
 
         with (
-            patch.object(main_module.sso, "get_group_ids_for_email") as mock_groups,
+            patch.object(main_module.sso, "get_identity_store_id") as mock_store_id,
+            patch.object(main_module.sso, "get_group_ids_for_email") as mock_email_groups,
             patch.object(main_module.sso, "get_user_group_ids") as mock_user_groups,
             patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
             patch.object(main_module.slack_helpers, "get_message_from_timestamp", return_value=None),
@@ -1714,7 +1788,8 @@ class TestExtendGrantRequesterEligibility:
         ):
             main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
 
-        mock_groups.assert_not_called()
+        mock_store_id.assert_not_called()
+        mock_email_groups.assert_not_called()
         mock_user_groups.assert_not_called()
         mock_delete_btn.assert_called_once()
         mock_create.assert_called_once()
@@ -1746,6 +1821,67 @@ class TestExtendGrantRequesterEligibility:
         mock_delete_btn.assert_called_once()
         mock_add.assert_called_once()
         mock_schedule.assert_called_once()
+
+    def test_handler_wires_payload_account_and_permission_set_into_eligibility_check(self, import_main):
+        main_module = import_main
+        payload = _build_account_extend_payload()
+        body = _build_extend_button_body(
+            payload.model_dump_json(),
+            clicker_id="U_REQ",
+            thread_ts="1700000000.123456",
+            message_ts="1700000000.999999",
+        )
+
+        # Statement matching only by permission set ARN allows extension.
+        main_module.cfg.statements = frozenset([_build_extend_statement(permission_set="arn:aws:sso:::permissionSet/ssoins-1234/ps-5678")])
+        client_allow = MagicMock()
+        client_allow.chat_postMessage.return_value = {"ts": "9999.0001"}
+        with (
+            patch.object(
+                main_module.access_control,
+                "can_extend_account_grant",
+                wraps=main_module.access_control.can_extend_account_grant,
+            ) as spy_allow,
+            patch.object(main_module.slack_helpers, "delete_extend_grant_button"),
+            patch.object(main_module.slack_helpers, "get_message_from_timestamp", return_value=None),
+            patch.object(main_module.schedule, "schedule_revoke_event", return_value=({"ScheduleArn": "arn:s"}, "new-sched")),
+            patch.object(main_module.sso, "create_account_assignment_and_wait_for_result") as mock_create_allow,
+            patch.object(main_module.event_publisher, "publish_access_event"),
+            patch("s3.log_operation"),
+        ):
+            main_module.handle_extend_grant_button_click(body=body, client=client_allow, context=MagicMock())
+
+        spy_allow.assert_called_once()
+        assert spy_allow.call_args.kwargs["account_id"] == "111111111111"
+        assert spy_allow.call_args.kwargs["permission_set_name"] == "eks-developer"
+        assert spy_allow.call_args.kwargs["permission_set_arn"] == "arn:aws:sso:::permissionSet/ssoins-1234/ps-5678"
+        mock_create_allow.assert_called_once()
+
+        # Statement matching neither name nor ARN refuses extension.
+        main_module.cfg.statements = frozenset([_build_extend_statement(permission_set="other-role")])
+        client_refuse = MagicMock()
+        with (
+            patch.object(
+                main_module.access_control,
+                "can_extend_account_grant",
+                wraps=main_module.access_control.can_extend_account_grant,
+            ) as spy_refuse,
+            patch.object(main_module.schedule, "schedule_revoke_event") as mock_schedule_refuse,
+            patch.object(main_module.sso, "create_account_assignment_and_wait_for_result") as mock_create_refuse,
+            patch.object(main_module.event_publisher, "publish_access_event") as mock_publish_refuse,
+            patch("s3.log_operation") as mock_audit_refuse,
+        ):
+            main_module.handle_extend_grant_button_click(body=body, client=client_refuse, context=MagicMock())
+
+        spy_refuse.assert_called_once()
+        assert spy_refuse.call_args.kwargs["account_id"] == "111111111111"
+        assert spy_refuse.call_args.kwargs["permission_set_name"] == "eks-developer"
+        assert spy_refuse.call_args.kwargs["permission_set_arn"] == "arn:aws:sso:::permissionSet/ssoins-1234/ps-5678"
+        mock_create_refuse.assert_not_called()
+        mock_publish_refuse.assert_not_called()
+        mock_schedule_refuse.assert_not_called()
+        mock_audit_refuse.assert_not_called()
+        client_refuse.chat_delete.assert_called_once_with(channel="C_TEST", ts="1700000000.999999")
 
 
 class TestExternalIdCorrelation:
