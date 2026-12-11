@@ -1333,6 +1333,62 @@ app.action(entities.ApproverAction.EarlyRevoke.value)(
 # ----------------------
 
 
+def _ensure_account_extension_eligible(  # noqa: PLR0913
+    account_id: str,
+    payload: slack_helpers.ExtendGrantButtonPayload,
+    client: WebClient,
+    channel_id: str,
+    thread_ts: str,
+    button_message_ts: str | None,
+) -> bool:
+    """Re-check requester eligibility before extending an account grant.
+
+    Returns True when the extension may proceed. On refusal, posts the reason in the thread;
+    deletes the clicked button message directly when ineligible, and keeps it on lookup failure
+    so a retry can succeed.
+    """
+
+    def requester_group_resolver() -> set[str]:
+        identity_store_id = sso.get_identity_store_id(cfg, sso_client)
+        return sso.get_user_group_ids(
+            identity_store_client=identity_store_client,
+            identity_store_id=identity_store_id,
+            user_principal_id=payload.user_principal_id,
+        )
+
+    try:
+        eligible = access_control.can_extend_account_grant(
+            statements=cfg.statements,
+            account_id=account_id,
+            permission_set_name=payload.permission_set_name or "",
+            permission_set_arn=payload.permission_set_arn,
+            requester_group_resolver=requester_group_resolver,
+        )
+    except Exception as error:
+        logger.exception(f"Failed to check requester eligibility for extension: {error}")
+        client.chat_postMessage(
+            channel=channel_id,
+            thread_ts=thread_ts,
+            text=f"<@{payload.requester_slack_id}> Could not complete the eligibility check to extend this session. Please try again.",
+        )
+        return False
+
+    if not eligible:
+        if button_message_ts:
+            try:
+                client.chat_delete(channel=channel_id, ts=button_message_ts)
+            except Exception as error:
+                logger.exception(f"Failed to delete extend grant button message: {error}")
+        client.chat_postMessage(
+            channel=channel_id,
+            thread_ts=thread_ts,
+            text=f"<@{payload.requester_slack_id}> You are no longer eligible to extend this session. Please open a new access request.",
+        )
+        return False
+
+    return True
+
+
 @handle_errors
 def handle_extend_grant_button_click(body: dict, client: WebClient, context: BoltContext) -> SlackResponse | None:  # noqa: ARG001, PLR0911, PLR0915
     """Handle the 'Extend access' button click."""
@@ -1343,7 +1399,8 @@ def handle_extend_grant_button_click(body: dict, client: WebClient, context: Bol
 
     clicker_slack_id = jp.search("user.id", body)
     channel_id = jp.search("channel.id", body)
-    thread_ts = jp.search("message.thread_ts", body) or jp.search("message.ts", body)
+    button_message_ts = jp.search("message.ts", body)
+    thread_ts = jp.search("message.thread_ts", body) or button_message_ts
 
     # Parse the button value
     button_value = jp.search("actions[0].value", body)
@@ -1375,9 +1432,6 @@ def handle_extend_grant_button_click(body: dict, client: WebClient, context: Bol
             text="Extension window has expired. You can only extend within 1 hour of session expiry.",
         )
 
-    # Delete extend button from thread
-    slack_helpers.delete_extend_grant_button(client, channel_id, thread_ts)
-
     # Reconstruct approver/requester User objects
     approver = entities.slack.User.model_validate(payload.approver)
     requester = entities.slack.User.model_validate(payload.requester)
@@ -1386,6 +1440,18 @@ def handle_extend_grant_button_click(body: dict, client: WebClient, context: Bol
 
     if payload.account_id and payload.permission_set_arn:
         # Account access extension
+        if not _ensure_account_extension_eligible(
+            account_id=payload.account_id,
+            payload=payload,
+            client=client,
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            button_message_ts=button_message_ts,
+        ):
+            return None
+
+        slack_helpers.delete_extend_grant_button(client, channel_id, thread_ts)
+
         assert payload.instance_arn is not None
         account_assignment = sso.UserAccountAssignment(
             instance_arn=payload.instance_arn,
@@ -1465,6 +1531,7 @@ def handle_extend_grant_button_click(body: dict, client: WebClient, context: Bol
         )
 
     elif payload.group_id:
+        slack_helpers.delete_extend_grant_button(client, channel_id, thread_ts)
         # Group access extension
         identity_store_id = payload.identity_store_id or sso.get_identity_store_id(cfg, sso_client)
         try:
@@ -1530,6 +1597,7 @@ def handle_extend_grant_button_click(body: dict, client: WebClient, context: Bol
             ),
         )
     else:
+        slack_helpers.delete_extend_grant_button(client, channel_id, thread_ts)
         return client.chat_postMessage(
             channel=channel_id,
             thread_ts=thread_ts,
