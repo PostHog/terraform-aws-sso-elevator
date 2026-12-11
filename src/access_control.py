@@ -198,6 +198,41 @@ class ExecuteDecisionResult(BaseModel):
     can_extend_expired_grant: bool = False
 
 
+def _filter_statements_for_requester(
+    statements: FrozenSet[Statement] | FrozenSet[GroupStatement],
+    requester_group_resolver: Callable[[], set[str]] | None,
+) -> FrozenSet[Statement] | FrozenSet[GroupStatement]:
+    """Filter statements to those the requester is currently eligible for.
+
+    Calls ``requester_group_resolver`` at most once, and only when at least one statement
+    restricts group membership, so no Identity Center call is made when the answer could not
+    change the outcome. If ``requester_group_resolver`` is None, returns ``statements`` unchanged.
+    """
+    if requester_group_resolver is None or not restricts_group_membership(statements):
+        return statements
+    return filter_eligible_statements(statements, requester_group_resolver())
+
+
+def can_extend_account_grant(
+    statements: FrozenSet[Statement],
+    account_id: str,
+    permission_set_name: str,
+    requester_group_resolver: Callable[[], set[str]],
+    permission_set_arn: str | None = None,
+) -> bool:
+    """Whether the requester is currently eligible to extend an account grant.
+
+    Only covering statements that allow extension are considered. If an unrestricted covering
+    statement allows extension, no Identity Center lookup is made; otherwise the requester's
+    current groups are resolved once and checked with the same eligibility filter approval uses.
+    """
+    affected = get_affected_statements(statements, account_id, permission_set_name, permission_set_arn)
+    extendable = frozenset(s for s in affected if s.can_extend_expired_grant)
+    if any(not s.required_group_membership for s in extendable):
+        return True
+    return bool(_filter_statements_for_requester(extendable, requester_group_resolver))
+
+
 def make_decision_on_approve_request(  # noqa: PLR0913
     action: entities.ApproverAction,
     statements: frozenset[Statement],
@@ -239,8 +274,8 @@ def make_decision_on_approve_request(  # noqa: PLR0913
     # available, otherwise a request whose requester lost eligibility could never be cleared.
     affected_statements = all_affected
     requester_ineligible = False
-    if action == entities.ApproverAction.Approve and requester_group_resolver is not None and restricts_group_membership(all_affected):
-        affected_statements = filter_eligible_statements(all_affected, requester_group_resolver())
+    if action == entities.ApproverAction.Approve:
+        affected_statements = _filter_statements_for_requester(all_affected, requester_group_resolver)
         requester_ineligible = bool(all_affected) and not affected_statements
 
     for statement in affected_statements:

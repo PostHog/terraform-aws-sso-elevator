@@ -273,6 +273,11 @@ app.shortcut("request_for_group_membership")(
 cache_for_dublicate_requests = {}
 
 
+def _requester_group_resolver(email: str) -> Callable[[], set[str]]:
+    """Build a lazy resolver for a requester's current SSO group IDs."""
+    return lambda: sso.get_group_ids_for_email(identity_store_client, sso_client, cfg, email)
+
+
 @handle_errors
 def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> SlackResponse:  # noqa: ARG001, PLR0911, PLR0912, PLR0915
     logger.info("Handling button click")
@@ -346,9 +351,6 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
         # Resolved fresh, and only if the decision actually needs it: the request may have been
         # pending long enough for the requester to leave the group that made them eligible, so a
         # membership snapshot taken at submission time cannot be trusted here.
-        def requester_group_resolver() -> set[str]:
-            return sso.get_group_ids_for_email(identity_store_client, sso_client, cfg, requester.email)
-
         decision = access_control.make_decision_on_approve_request(
             action=payload.action,
             statements=cfg.statements,
@@ -359,7 +361,7 @@ def handle_button_click(body: dict, client: WebClient, context: BoltContext) -> 
             permission_set_arn=permission_set.arn,
             approver_slack_id=approver.id,
             approver_group_resolver=approver_group_resolver,
-            requester_group_resolver=requester_group_resolver,
+            requester_group_resolver=_requester_group_resolver(requester.email),
         )
         logger.info("Decision on request was made", extra={"decision": decision.dict()})
 
@@ -1333,6 +1335,48 @@ app.action(entities.ApproverAction.EarlyRevoke.value)(
 # ----------------------
 
 
+def _ensure_account_extension_eligible(
+    payload: slack_helpers.ExtendGrantButtonPayload,
+    requester: entities.slack.User,
+    client: WebClient,
+    channel_id: str,
+    thread_ts: str,
+) -> bool:
+    """Re-check requester eligibility before extending an account grant.
+
+    Returns True when the extension may proceed. On refusal, posts the reason in the thread;
+    removes the extend button when ineligible, and keeps it on lookup failure so a retry can succeed.
+    """
+    assert payload.account_id is not None
+    try:
+        eligible = access_control.can_extend_account_grant(
+            statements=cfg.statements,
+            account_id=payload.account_id,
+            permission_set_name=payload.permission_set_name or "",
+            permission_set_arn=payload.permission_set_arn,
+            requester_group_resolver=_requester_group_resolver(requester.email),
+        )
+    except Exception as error:
+        logger.exception(f"Failed to check requester eligibility for extension: {error}")
+        client.chat_postMessage(
+            channel=channel_id,
+            thread_ts=thread_ts,
+            text=f"<@{requester.id}> Could not complete the eligibility check to extend this session. Please try again.",
+        )
+        return False
+
+    if not eligible:
+        slack_helpers.delete_extend_grant_button(client, channel_id, thread_ts)
+        client.chat_postMessage(
+            channel=channel_id,
+            thread_ts=thread_ts,
+            text=f"<@{requester.id}> You are no longer eligible to extend this session. Please open a new access request.",
+        )
+        return False
+
+    return True
+
+
 @handle_errors
 def handle_extend_grant_button_click(body: dict, client: WebClient, context: BoltContext) -> SlackResponse | None:  # noqa: ARG001, PLR0911, PLR0915
     """Handle the 'Extend access' button click."""
@@ -1375,14 +1419,21 @@ def handle_extend_grant_button_click(body: dict, client: WebClient, context: Bol
             text="Extension window has expired. You can only extend within 1 hour of session expiry.",
         )
 
-    # Delete extend button from thread
-    slack_helpers.delete_extend_grant_button(client, channel_id, thread_ts)
-
     # Reconstruct approver/requester User objects
     approver = entities.slack.User.model_validate(payload.approver)
     requester = entities.slack.User.model_validate(payload.requester)
     extension_duration = timedelta(minutes=payload.extension_duration_in_minutes)
     new_extensions_count = payload.extensions_count + 1
+
+    if (
+        payload.account_id
+        and payload.permission_set_arn
+        and not _ensure_account_extension_eligible(payload, requester, client, channel_id, thread_ts)
+    ):
+        return None
+
+    # Delete extend button from thread
+    slack_helpers.delete_extend_grant_button(client, channel_id, thread_ts)
 
     if payload.account_id and payload.permission_set_arn:
         # Account access extension

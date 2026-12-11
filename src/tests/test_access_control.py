@@ -10,6 +10,7 @@ from access_control import (
     AccessRequestDecision,
     ApproveRequestDecision,
     DecisionReason,
+    can_extend_account_grant,
     execute_decision,
     make_decision_on_access_request,
     make_decision_on_approve_request,
@@ -1904,15 +1905,16 @@ def test_rollback_alert_posts_to_error_channel():
     assert mock_slack.chat_postMessage.call_args.kwargs["channel"] == "C_ERR"
 
 
-def _account_statement(required_group_membership=()) -> Statement:
-    """An account statement for 111111111111 / AdministratorAccess, approved by approver@example.com."""
+def _account_statement(required_group_membership=(), can_extend_expired_grant=False, permission_set="AdministratorAccess") -> Statement:
+    """An account statement for 111111111111, approved by approver@example.com."""
     return Statement.model_validate(
         {
             "resource_type": "Account",
             "resource": ["111111111111"],
-            "permission_set": ["AdministratorAccess"],
+            "permission_set": [permission_set],
             "approvers": ["approver@example.com"],
             "required_group_membership": list(required_group_membership),
+            "can_extend_expired_grant": can_extend_expired_grant,
         }
     )
 
@@ -2017,3 +2019,174 @@ class TestRequesterLookupIsAvoidedWhenItCannotMatter:
         resolver = MagicMock(side_effect=RuntimeError("identity store unavailable"))
         with pytest.raises(RuntimeError):
             _decide_on_approve(entities.ApproverAction.Approve, frozenset([_account_statement(["admin-group"])]), resolver)
+
+
+class TestRequesterEligibilityAtExtensionTime:
+    """Extension re-checks requester eligibility against covering extendable statements."""
+
+    RESTRICTED_EXTENDABLE = frozenset([_account_statement(["admin-group"], can_extend_expired_grant=True)])
+
+    def test_extension_allowed_while_requester_remains_in_required_group(self):
+        resolver = MagicMock(return_value={"admin-group"})
+        assert (
+            can_extend_account_grant(
+                statements=self.RESTRICTED_EXTENDABLE,
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                requester_group_resolver=resolver,
+            )
+            is True
+        )
+        resolver.assert_called_once_with()
+
+    def test_extension_refused_when_requester_left_required_group(self):
+        resolver = MagicMock(return_value=set())
+        assert (
+            can_extend_account_grant(
+                statements=self.RESTRICTED_EXTENDABLE,
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                requester_group_resolver=resolver,
+            )
+            is False
+        )
+        resolver.assert_called_once_with()
+
+    def test_unrestricted_extendable_statement_skips_resolver(self):
+        resolver = MagicMock(return_value=set())
+        statements = frozenset([_account_statement(can_extend_expired_grant=True)])
+        assert (
+            can_extend_account_grant(
+                statements=statements,
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                requester_group_resolver=resolver,
+            )
+            is True
+        )
+        resolver.assert_not_called()
+
+    def test_unrestricted_non_extendable_statement_does_not_allow_extension(self):
+        statements = frozenset(
+            [
+                _account_statement(["admin-group"], can_extend_expired_grant=True),
+                _account_statement(can_extend_expired_grant=False),
+            ]
+        )
+        assert (
+            can_extend_account_grant(
+                statements=statements,
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                requester_group_resolver=set,
+            )
+            is False
+        )
+
+    def test_unrestricted_extendable_statement_still_allows_extension_without_lookup(self):
+        resolver = MagicMock(side_effect=RuntimeError("should not be called"))
+        statements = frozenset(
+            [
+                _account_statement(["admin-group"], can_extend_expired_grant=True),
+                _account_statement(can_extend_expired_grant=True),
+            ]
+        )
+        assert (
+            can_extend_account_grant(
+                statements=statements,
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                requester_group_resolver=resolver,
+            )
+            is True
+        )
+        resolver.assert_not_called()
+
+    def test_multiple_restricted_extendable_statements_resolve_once(self):
+        resolver = MagicMock(return_value={"group-b"})
+        statements = frozenset(
+            [
+                _account_statement(["group-a"], can_extend_expired_grant=True),
+                _account_statement(["group-b"], can_extend_expired_grant=True),
+            ]
+        )
+        assert (
+            can_extend_account_grant(
+                statements=statements,
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                requester_group_resolver=resolver,
+            )
+            is True
+        )
+        resolver.assert_called_once_with()
+
+    def test_restricted_non_extendable_statement_does_not_trigger_resolver(self):
+        resolver = MagicMock(return_value=set())
+        statements = frozenset(
+            [
+                _account_statement(can_extend_expired_grant=True),
+                _account_statement(["admin-group"], can_extend_expired_grant=False),
+            ]
+        )
+        assert (
+            can_extend_account_grant(
+                statements=statements,
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                requester_group_resolver=resolver,
+            )
+            is True
+        )
+        resolver.assert_not_called()
+
+    def test_refused_when_no_statement_covers_grant_and_resolver_not_called(self):
+        resolver = MagicMock(return_value={"admin-group"})
+        assert (
+            can_extend_account_grant(
+                statements=frozenset(),
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                requester_group_resolver=resolver,
+            )
+            is False
+        )
+        resolver.assert_not_called()
+
+    def test_refused_when_covering_statement_disables_extension(self):
+        resolver = MagicMock(return_value={"admin-group"})
+        statements = frozenset([_account_statement(["admin-group"], can_extend_expired_grant=False)])
+        assert (
+            can_extend_account_grant(
+                statements=statements,
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                requester_group_resolver=resolver,
+            )
+            is False
+        )
+        resolver.assert_not_called()
+
+    def test_matches_permission_set_by_arn(self):
+        ps_arn = "arn:aws:sso:::permissionSet/ssoins-1234/ps-5678"
+        statements = frozenset([_account_statement(["admin-group"], can_extend_expired_grant=True, permission_set=ps_arn)])
+        assert (
+            can_extend_account_grant(
+                statements=statements,
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                permission_set_arn=ps_arn,
+                requester_group_resolver=lambda: {"admin-group"},
+            )
+            is True
+        )
+
+    def test_resolver_failure_propagates(self):
+        resolver = MagicMock(side_effect=RuntimeError("identity store unavailable"))
+        with pytest.raises(RuntimeError):
+            can_extend_account_grant(
+                statements=self.RESTRICTED_EXTENDABLE,
+                account_id="111111111111",
+                permission_set_name="AdministratorAccess",
+                requester_group_resolver=resolver,
+            )

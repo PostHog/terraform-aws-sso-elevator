@@ -1340,6 +1340,21 @@ def _build_account_extend_payload(requester_id: str = "U_REQ"):  # noqa: ANN202
     )
 
 
+def _build_extend_statement(required_group_membership=(), can_extend_expired_grant: bool = True):  # noqa: ANN202
+    from statement import Statement
+
+    return Statement.model_validate(
+        {
+            "resource_type": "Account",
+            "resource": ["111111111111"],
+            "permission_set": ["eks-developer"],
+            "approvers": ["approver@example.com"],
+            "required_group_membership": list(required_group_membership),
+            "can_extend_expired_grant": can_extend_expired_grant,
+        }
+    )
+
+
 def _build_group_extend_payload(requester_id: str = "U_REQ"):  # noqa: ANN202
     from datetime import datetime, timezone
 
@@ -1371,6 +1386,7 @@ class TestExtendGrantPublishesAccessEvent:
         from datetime import datetime, timedelta, timezone
 
         main_module = import_main
+        main_module.cfg.statements = frozenset([_build_extend_statement()])
         payload = _build_account_extend_payload().model_copy(update={"expired_at": "2026-06-01T11:45:00+00:00"})
         body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
         client = MagicMock()
@@ -1421,6 +1437,7 @@ class TestExtendGrantPublishesAccessEvent:
         would tell eks-auth-updater to add a ConfigMap entry that doesn't yet correspond
         to a real SSO assignment."""
         main_module = import_main
+        main_module.cfg.statements = frozenset([_build_extend_statement()])
         call_order: list[str] = []
 
         payload = _build_account_extend_payload()
@@ -1455,6 +1472,7 @@ class TestExtendGrantPublishesAccessEvent:
         import botocore.exceptions
 
         main_module = import_main
+        main_module.cfg.statements = frozenset([_build_extend_statement()])
         conflict = botocore.exceptions.ClientError(
             {"Error": {"Code": "ConflictException", "Message": "in progress"}},  # type: ignore[arg-type]
             "CreateAccountAssignment",
@@ -1542,6 +1560,192 @@ class TestExtendGrantPublishesAccessEvent:
             main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
 
         mock_publish.assert_not_called()
+
+
+class TestExtendGrantRequesterEligibility:
+    """Account grant extensions re-check requester group membership before granting."""
+
+    def test_eligible_requester_extends_when_in_required_group(self, import_main):
+        main_module = import_main
+        main_module.cfg.statements = frozenset([_build_extend_statement(["group-1"])])
+        payload = _build_account_extend_payload()
+        body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
+        client = MagicMock()
+        client.chat_postMessage.return_value = {"ts": "9999.0001"}
+
+        with (
+            patch.object(main_module.sso, "get_group_ids_for_email", return_value={"group-1"}) as mock_groups,
+            patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
+            patch.object(main_module.slack_helpers, "get_message_from_timestamp", return_value=None),
+            patch.object(
+                main_module.schedule, "schedule_revoke_event", return_value=({"ScheduleArn": "arn:s"}, "new-sched")
+            ) as mock_schedule,
+            patch.object(main_module.sso, "create_account_assignment_and_wait_for_result") as mock_create,
+            patch.object(main_module.event_publisher, "publish_access_event") as mock_publish,
+            patch("s3.log_operation") as mock_audit,
+        ):
+            main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
+
+        mock_groups.assert_called_once_with(
+            main_module.identity_store_client,
+            main_module.sso_client,
+            main_module.cfg,
+            "alice@example.com",
+        )
+        mock_delete_btn.assert_called_once()
+        mock_create.assert_called_once()
+        mock_publish.assert_called_once()
+        mock_schedule.assert_called_once()
+        mock_audit.assert_called_once()
+        texts = [c.kwargs.get("text", "") for c in client.chat_postMessage.call_args_list]
+        assert any("Access extended for 60 minutes." in t for t in texts), texts
+
+    def test_ineligible_requester_refused_and_button_removed(self, import_main):
+        main_module = import_main
+        main_module.cfg.statements = frozenset([_build_extend_statement(["group-1"])])
+        payload = _build_account_extend_payload()
+        body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
+        client = MagicMock()
+
+        with (
+            patch.object(main_module.sso, "get_group_ids_for_email", return_value=set()) as mock_groups,
+            patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
+            patch.object(main_module.schedule, "schedule_revoke_event") as mock_schedule,
+            patch.object(main_module.sso, "create_account_assignment_and_wait_for_result") as mock_create,
+            patch.object(main_module.event_publisher, "publish_access_event") as mock_publish,
+            patch("s3.log_operation") as mock_audit,
+        ):
+            main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
+
+        mock_groups.assert_called_once()
+        mock_delete_btn.assert_called_once()
+        mock_create.assert_not_called()
+        mock_publish.assert_not_called()
+        mock_schedule.assert_not_called()
+        mock_audit.assert_not_called()
+        texts = [c.kwargs.get("text", "") for c in client.chat_postMessage.call_args_list]
+        assert any("no longer eligible" in t and "new" in t for t in texts), texts
+
+    def test_refused_when_no_statement_covers_grant_anymore(self, import_main):
+        main_module = import_main
+        main_module.cfg.statements = frozenset()
+        payload = _build_account_extend_payload()
+        body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
+        client = MagicMock()
+
+        with (
+            patch.object(main_module.sso, "get_group_ids_for_email") as mock_groups,
+            patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
+            patch.object(main_module.schedule, "schedule_revoke_event") as mock_schedule,
+            patch.object(main_module.sso, "create_account_assignment_and_wait_for_result") as mock_create,
+            patch.object(main_module.event_publisher, "publish_access_event") as mock_publish,
+            patch("s3.log_operation") as mock_audit,
+        ):
+            main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
+
+        mock_groups.assert_not_called()
+        mock_delete_btn.assert_called_once()
+        mock_create.assert_not_called()
+        mock_publish.assert_not_called()
+        mock_schedule.assert_not_called()
+        mock_audit.assert_not_called()
+        texts = [c.kwargs.get("text", "") for c in client.chat_postMessage.call_args_list]
+        assert any("no longer eligible" in t for t in texts), texts
+
+    def test_resolver_failure_refuses_and_keeps_button_for_retry(self, import_main):
+        main_module = import_main
+        main_module.cfg.statements = frozenset([_build_extend_statement(["group-1"])])
+        payload = _build_account_extend_payload()
+        body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
+        client = MagicMock()
+        client.chat_postMessage.return_value = {"ts": "9999.0001"}
+
+        with (
+            patch.object(
+                main_module.sso,
+                "get_group_ids_for_email",
+                side_effect=[RuntimeError("identity store unavailable"), {"group-1"}],
+            ),
+            patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
+            patch.object(main_module.slack_helpers, "get_message_from_timestamp", return_value=None),
+            patch.object(
+                main_module.schedule, "schedule_revoke_event", return_value=({"ScheduleArn": "arn:s"}, "new-sched")
+            ) as mock_schedule,
+            patch.object(main_module.sso, "create_account_assignment_and_wait_for_result") as mock_create,
+            patch.object(main_module.event_publisher, "publish_access_event") as mock_publish,
+            patch("s3.log_operation") as mock_audit,
+        ):
+            main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
+
+            mock_delete_btn.assert_not_called()
+            mock_create.assert_not_called()
+            mock_publish.assert_not_called()
+            mock_schedule.assert_not_called()
+            mock_audit.assert_not_called()
+            first_texts = [c.kwargs.get("text", "") for c in client.chat_postMessage.call_args_list]
+            assert any("try again" in t.lower() for t in first_texts), first_texts
+
+            # A second click inside the window succeeds once the lookup recovers.
+            main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
+
+        mock_delete_btn.assert_called_once()
+        mock_create.assert_called_once()
+        mock_publish.assert_called_once()
+        mock_schedule.assert_called_once()
+        mock_audit.assert_called_once()
+
+    def test_unrestricted_statement_makes_no_identity_store_call(self, import_main):
+        main_module = import_main
+        main_module.cfg.statements = frozenset([_build_extend_statement()])
+        payload = _build_account_extend_payload()
+        body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
+        client = MagicMock()
+        client.chat_postMessage.return_value = {"ts": "9999.0001"}
+
+        with (
+            patch.object(main_module.sso, "get_group_ids_for_email") as mock_groups,
+            patch.object(main_module.sso, "get_user_group_ids") as mock_user_groups,
+            patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
+            patch.object(main_module.slack_helpers, "get_message_from_timestamp", return_value=None),
+            patch.object(main_module.schedule, "schedule_revoke_event", return_value=({"ScheduleArn": "arn:s"}, "new-sched")),
+            patch.object(main_module.sso, "create_account_assignment_and_wait_for_result") as mock_create,
+            patch.object(main_module.event_publisher, "publish_access_event"),
+            patch("s3.log_operation"),
+        ):
+            main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
+
+        mock_groups.assert_not_called()
+        mock_user_groups.assert_not_called()
+        mock_delete_btn.assert_called_once()
+        mock_create.assert_called_once()
+
+    def test_group_extend_makes_no_requester_group_lookup(self, import_main):
+        main_module = import_main
+        payload = _build_group_extend_payload()
+        body = _build_extend_button_body(payload.model_dump_json(), clicker_id="U_REQ")
+        client = MagicMock()
+        client.chat_postMessage.return_value = {"ts": "9999.0001"}
+
+        with (
+            patch.object(main_module.sso, "get_group_ids_for_email") as mock_groups,
+            patch.object(main_module.sso, "get_user_group_ids") as mock_user_groups,
+            patch.object(main_module.slack_helpers, "delete_extend_grant_button") as mock_delete_btn,
+            patch.object(main_module.slack_helpers, "get_message_from_timestamp", return_value=None),
+            patch.object(
+                main_module.schedule,
+                "schedule_group_revoke_event",
+                return_value=({"ScheduleArn": "arn:s"}, "new-sched"),
+            ) as mock_schedule,
+            patch.object(main_module.sso, "add_user_to_a_group", return_value={"MembershipId": "m-1"}) as mock_add,
+            patch("s3.log_operation"),
+        ):
+            main_module.handle_extend_grant_button_click(body=body, client=client, context=MagicMock())
+
+        mock_groups.assert_not_called()
+        mock_user_groups.assert_not_called()
+        mock_delete_btn.assert_called_once()
+        mock_add.assert_called_once()
+        mock_schedule.assert_called_once()
 
 
 class TestExternalIdCorrelation:
